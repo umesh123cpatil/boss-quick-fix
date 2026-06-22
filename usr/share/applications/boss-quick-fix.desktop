@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=BOSS Quick Fix Center
+Comment=Optimize, Repair, and Monitor your Linux System
+Exec=/usr/bin/boss-quick-fix
+Icon=utilities-system-monitor
+Terminal=false
+Type=Application
+Categories=System;Utility;Settings;
+StartupNotify=true

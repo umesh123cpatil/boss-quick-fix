@@ -1,0 +1,10 @@
+Package: boss-quick-fix
+Version: 1.0.0
+Architecture: all
+Maintainer: Your Name <your.email@example.com>
+Depends: python3, python3-gi, gir1.2-gtk-3.0, python3-psutil
+Section: utils
+Priority: optional
+Description: Unified system optimizer and dashboard for Linux.
+ Features heavy app detection, smart disk cleanup, full diagnostics engine,
+ real-time monitoring, and a 1-hour Boost Mode.

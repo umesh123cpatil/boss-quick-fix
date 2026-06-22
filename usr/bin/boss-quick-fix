@@ -1,0 +1,1127 @@
+#!/usr/bin/env python3
+"""
+BOSS Quick Fix Center
+---------------------
+A unified system optimizer for BOSS Linux.
+Combines: Heavy App Detection, Smart Disk Cleanup, Full Diagnostics Engine,
+          Boost Mode (1hr timer), Real-Time Dashboard, Desktop Refresh, Network Repair.
+"""
+
+import gi
+import os
+import signal
+import psutil
+import subprocess
+import threading
+import shutil
+from pathlib import Path
+from datetime import datetime, timedelta
+
+gi.require_version('Gtk', '3.0')
+from gi.repository import Gtk, GLib, Gdk
+
+# ──────────────────────────────────────────────
+# GLOBAL THEME  (injected via CSS)
+# ──────────────────────────────────────────────
+CSS = """
+/* ── Window & Base ── */
+window {
+    background-color: #0f1117;
+    color: #e2e8f0;
+}
+
+/* ── Notebook / Tabs ── */
+notebook > header {
+    background-color: #0f1117;
+    border-bottom: 1px solid #1e2433;
+    padding: 4px 8px 0 8px;
+}
+notebook > header > tabs > tab {
+    background-color: transparent;
+    color: #94a3b8;
+    padding: 8px 20px;
+    border: none;
+    border-radius: 6px 6px 0 0;
+    font-size: 13px;
+    font-weight: bold;
+}
+notebook > header > tabs > tab:checked {
+    background-color: #1e2433;
+    color: #e2e8f0;
+    border-bottom: 2px solid #6366f1;
+}
+notebook > header > tabs > tab:hover:not(:checked) {
+    background-color: #161b27;
+    color: #cbd5e1;
+}
+notebook > stack {
+    background-color: #0f1117;
+}
+
+/* ── Cards / Frames ── */
+.card {
+    background-color: #1a1f2e;
+    border: 1px solid #252d40;
+    border-radius: 10px;
+    padding: 18px;
+}
+.card-header {
+    font-size: 13px;
+    font-weight: bold;
+    color: #94a3b8;
+}
+
+/* ── Metric Tiles ── */
+.metric-tile {
+    background-color: #141824;
+    border: 1px solid #252d40;
+    border-radius: 8px;
+    padding: 14px 18px;
+}
+.metric-value {
+    font-size: 28px;
+    font-weight: bold;
+    color: #e2e8f0;
+}
+.metric-label {
+    font-size: 11px;
+    font-weight: bold;
+    color: #64748b;
+}
+
+/* ── Health Score ── */
+.health-score {
+    font-size: 36px;
+    font-weight: bold;
+    color: #6366f1;
+}
+.health-good  { color: #22c55e; }
+.health-warn  { color: #f59e0b; }
+.health-crit  { color: #ef4444; }
+
+/* ── Status Badges ── */
+.badge-green  { color: #22c55e; font-weight: bold; }
+.badge-orange { color: #f59e0b; font-weight: bold; }
+.badge-red    { color: #ef4444; font-weight: bold; }
+.badge-gray   { color: #64748b; font-weight: bold; }
+
+/* ── Buttons ── */
+button {
+    background-color: #252d40;
+    color: #e2e8f0;
+    border: 1px solid #333d55;
+    border-radius: 6px;
+    padding: 7px 16px;
+    font-size: 12px;
+    font-weight: bold;
+}
+button:hover {
+    background-color: #2e3850;
+    border-color: #4a5568;
+}
+button.suggested-action {
+    background-color: #4f46e5;
+    color: #ffffff;
+    border-color: #4f46e5;
+}
+button.suggested-action:hover {
+    background-color: #6366f1;
+    border-color: #6366f1;
+}
+button.destructive-action {
+    background-color: #b91c1c;
+    color: #ffffff;
+    border-color: #b91c1c;
+}
+button.destructive-action:hover {
+    background-color: #dc2626;
+}
+button.action-green {
+    background-color: #15803d;
+    color: #ffffff;
+    border-color: #15803d;
+}
+button.action-green:hover {
+    background-color: #16a34a;
+}
+
+/* ── TreeViews ── */
+treeview {
+    background-color: #141824;
+    color: #cbd5e1;
+    border-radius: 6px;
+    font-size: 12px;
+}
+treeview:selected {
+    background-color: #312e81;
+    color: #ffffff;
+}
+treeview header button {
+    background-color: #1e2433;
+    color: #64748b;
+    border: none;
+    border-right: 1px solid #252d40;
+    padding: 6px 10px;
+    font-size: 11px;
+    font-weight: bold;
+    border-radius: 0;
+}
+
+/* ── Scrollbars ── */
+scrollbar {
+    background-color: transparent;
+    border: none;
+}
+scrollbar slider {
+    background-color: #2d3748;
+    border-radius: 4px;
+    min-width: 5px;
+    min-height: 5px;
+}
+scrollbar slider:hover {
+    background-color: #4a5568;
+}
+
+/* ── Separators ── */
+separator {
+    background-color: #1e2433;
+    min-height: 1px;
+}
+
+/* ── Status bar ── */
+.statusbar {
+    font-size: 11px;
+    color: #475569;
+    padding: 4px 0 0 0;
+}
+
+/* ── Section header labels ── */
+.section-title {
+    font-size: 13px;
+    font-weight: bold;
+    color: #94a3b8;
+    padding-bottom: 4px;
+}
+
+/* ── Diag result rows ── */
+.diag-row {
+    background-color: #141824;
+    border: 1px solid #252d40;
+    border-radius: 7px;
+    padding: 10px 14px;
+}
+"""
+
+
+def format_size(size_in_bytes):
+    for unit in ['B', 'KB', 'MB', 'GB']:
+        if size_in_bytes < 1024.0:
+            return f"{size_in_bytes:.1f} {unit}"
+        size_in_bytes /= 1024.0
+    return f"{size_in_bytes:.1f} TB"
+
+
+def apply_css_class(widget, *classes):
+    ctx = widget.get_style_context()
+    for c in classes:
+        ctx.add_class(c)
+
+
+# ──────────────────────────────────────────────
+# MAIN APPLICATION
+# ──────────────────────────────────────────────
+class BOSSQuickFix(Gtk.Window):
+
+    def __init__(self):
+        super().__init__(title="BOSS Quick Fix Center")
+        self.set_default_size(780, 900)
+        self.set_position(Gtk.WindowPosition.CENTER)
+
+        # ── Apply dark theme CSS ──
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(),
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        # ── State ──
+        self.total_recovered_bytes = 0
+        self.boost_active = False
+        self.boost_end_time = None
+        self.updates_pending = False
+        self.updates_checked = False
+
+        # ── Outer layout ──
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.add(outer)
+
+        # Title bar strip
+        titlebar = self._make_titlebar()
+        outer.pack_start(titlebar, False, False, 0)
+
+        # Notebook
+        self.notebook = Gtk.Notebook()
+        self.notebook.set_show_border(False)
+        outer.pack_start(self.notebook, True, True, 0)
+
+        # Status bar
+        self.status_lbl = Gtk.Label(xalign=0)
+        self.status_lbl.set_markup("<span>Initializing…</span>")
+        apply_css_class(self.status_lbl, "statusbar")
+        status_bar_wrap = Gtk.Box()
+        status_bar_wrap.set_border_width(8)
+        status_bar_wrap.pack_start(self.status_lbl, True, True, 0)
+        outer.pack_start(status_bar_wrap, False, False, 0)
+
+        # ── Build tabs ──
+        self._build_dashboard_tab()
+        self._build_fixes_tab()
+        self._build_diagnostics_tab()
+        self._build_quick_actions_tab()
+
+        # ── Initial data load ──
+        self.refresh_fixes_data()
+        threading.Thread(target=self._check_updates_bg, daemon=True).start()
+
+        # ── Timers ──
+        GLib.timeout_add_seconds(1,  self._tick_dashboard)    # 1s  → live metrics
+        GLib.timeout_add_seconds(20, self._tick_fixes)         # 20s → app/disk lists
+
+    # ──────────────────────────────────────────
+    # TITLE BAR
+    # ──────────────────────────────────────────
+    def _make_titlebar(self):
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        bar.set_border_width(16)
+
+        icon = Gtk.Image.new_from_icon_name("utilities-system-monitor", Gtk.IconSize.LARGE_TOOLBAR)
+        bar.pack_start(icon, False, False, 0)
+
+        title = Gtk.Label()
+        title.set_markup("<span size='large' weight='ultrabold'>BOSS Quick Fix Center</span>")
+        bar.pack_start(title, False, False, 0)
+
+        self.topbar_health = Gtk.Label()
+        self.topbar_health.set_markup("<span color='#64748b'>●  Calculating…</span>")
+        bar.pack_end(self.topbar_health, False, False, 0)
+
+        sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        wrap.pack_start(bar, False, False, 0)
+        wrap.pack_start(sep, False, False, 0)
+        return wrap
+
+    # ──────────────────────────────────────────
+    # TAB 1 — REAL-TIME DASHBOARD
+    # ──────────────────────────────────────────
+    def _build_dashboard_tab(self):
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        box.set_border_width(20)
+        scroll.add(box)
+
+        # ── Health Score card ──
+        health_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        apply_css_class(health_card, "card")
+
+        hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        hdr_lbl = Gtk.Label(label="SYSTEM HEALTH", xalign=0)
+        apply_css_class(hdr_lbl, "card-header")
+        hdr_row.pack_start(hdr_lbl, True, True, 0)
+        self.health_time_lbl = Gtk.Label(xalign=1)
+        apply_css_class(self.health_time_lbl, "badge-gray")
+        hdr_row.pack_end(self.health_time_lbl, False, False, 0)
+        health_card.pack_start(hdr_row, False, False, 0)
+
+        self.health_score_lbl = Gtk.Label()
+        self.health_score_lbl.set_markup("<span size='36000' weight='ultrabold' color='#6366f1'>—</span>")
+        self.health_score_lbl.set_xalign(0)
+        health_card.pack_start(self.health_score_lbl, False, False, 0)
+
+        indicators_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=24)
+        self.ind_mem   = Gtk.Label(xalign=0)
+        self.ind_cpu   = Gtk.Label(xalign=0)
+        self.ind_disk  = Gtk.Label(xalign=0)
+        self.ind_upd   = Gtk.Label(xalign=0)
+        for lbl in (self.ind_mem, self.ind_cpu, self.ind_disk, self.ind_upd):
+            lbl.set_markup("<span color='#475569'>●  —</span>")
+            indicators_box.pack_start(lbl, False, False, 0)
+        health_card.pack_start(indicators_box, False, False, 0)
+        box.pack_start(health_card, False, False, 0)
+
+        # ── Live Metrics grid (2 × 2) ──
+        metrics_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        apply_css_class(metrics_card, "card")
+        m_hdr = Gtk.Label(label="LIVE METRICS", xalign=0)
+        apply_css_class(m_hdr, "card-header")
+        metrics_card.pack_start(m_hdr, False, False, 0)
+
+        grid = Gtk.Grid()
+        grid.set_column_spacing(12)
+        grid.set_row_spacing(12)
+        grid.set_column_homogeneous(True)
+        metrics_card.pack_start(grid, False, False, 0)
+
+        self.tile_cpu  = self._make_metric_tile("CPU",  "—")
+        self.tile_ram  = self._make_metric_tile("RAM",  "—")
+        self.tile_disk = self._make_metric_tile("Disk", "—")
+        self.tile_temp = self._make_metric_tile("Temp", "—")
+
+        grid.attach(self.tile_cpu[0],  0, 0, 1, 1)
+        grid.attach(self.tile_ram[0],  1, 0, 1, 1)
+        grid.attach(self.tile_disk[0], 0, 1, 1, 1)
+        grid.attach(self.tile_temp[0], 1, 1, 1, 1)
+
+        box.pack_start(metrics_card, False, False, 0)
+
+        # ── Memory detail bar ──
+        mem_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        apply_css_class(mem_card, "card")
+        mem_hdr = Gtk.Label(label="MEMORY BREAKDOWN", xalign=0)
+        apply_css_class(mem_hdr, "card-header")
+        mem_card.pack_start(mem_hdr, False, False, 0)
+        self.mem_bar = Gtk.ProgressBar()
+        self.mem_bar.set_show_text(True)
+        mem_card.pack_start(self.mem_bar, False, False, 0)
+        self.mem_detail_lbl = Gtk.Label(xalign=0)
+        apply_css_class(self.mem_detail_lbl, "badge-gray")
+        mem_card.pack_start(self.mem_detail_lbl, False, False, 0)
+        box.pack_start(mem_card, False, False, 0)
+
+        # ── Swap detail bar ──
+        swap_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        apply_css_class(swap_card, "card")
+        swap_hdr = Gtk.Label(label="SWAP USAGE", xalign=0)
+        apply_css_class(swap_hdr, "card-header")
+        swap_card.pack_start(swap_hdr, False, False, 0)
+        self.swap_bar = Gtk.ProgressBar()
+        self.swap_bar.set_show_text(True)
+        swap_card.pack_start(self.swap_bar, False, False, 0)
+        self.swap_detail_lbl = Gtk.Label(xalign=0)
+        apply_css_class(self.swap_detail_lbl, "badge-gray")
+        swap_card.pack_start(self.swap_detail_lbl, False, False, 0)
+        box.pack_start(swap_card, False, False, 0)
+
+        # ── Disk detail bar ──
+        disk_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        apply_css_class(disk_card, "card")
+        disk_hdr = Gtk.Label(label="DISK USAGE  ( / )", xalign=0)
+        apply_css_class(disk_hdr, "card-header")
+        disk_card.pack_start(disk_hdr, False, False, 0)
+        self.disk_bar = Gtk.ProgressBar()
+        self.disk_bar.set_show_text(True)
+        disk_card.pack_start(self.disk_bar, False, False, 0)
+        self.disk_detail_lbl = Gtk.Label(xalign=0)
+        apply_css_class(self.disk_detail_lbl, "badge-gray")
+        disk_card.pack_start(self.disk_detail_lbl, False, False, 0)
+        box.pack_start(disk_card, False, False, 0)
+
+        self.notebook.append_page(scroll, Gtk.Label(label="  Dashboard  "))
+
+    def _make_metric_tile(self, label_text, initial_value):
+        tile = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        apply_css_class(tile, "metric-tile")
+
+        lbl = Gtk.Label(label=label_text, xalign=0)
+        apply_css_class(lbl, "metric-label")
+
+        val = Gtk.Label(xalign=0)
+        val.set_markup(f"<span size='24000' weight='ultrabold'>{initial_value}</span>")
+        apply_css_class(val, "metric-value")
+
+        tile.pack_start(lbl, False, False, 0)
+        tile.pack_start(val, False, False, 0)
+        return tile, val
+
+    # ──────────────────────────────────────────
+    # TAB 2 — OPTIMIZATION & FIXES
+    # ──────────────────────────────────────────
+    def _build_fixes_tab(self):
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        box.set_border_width(20)
+        scroll.add(box)
+
+        # ── Heavy Applications ──
+        app_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        apply_css_class(app_card, "card")
+
+        app_hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        app_hdr = Gtk.Label(label="HEAVY APPLICATIONS  (>100 MB RAM)", xalign=0)
+        apply_css_class(app_hdr, "card-header")
+        app_hdr_row.pack_start(app_hdr, True, True, 0)
+        self.app_count_lbl = Gtk.Label()
+        apply_css_class(self.app_count_lbl, "badge-gray")
+        app_hdr_row.pack_end(self.app_count_lbl, False, False, 0)
+        app_card.pack_start(app_hdr_row, False, False, 0)
+
+        # Model: [Selected, Name, RAM_str, RAM_bytes, PID]
+        self.app_store = Gtk.ListStore(bool, str, str, float, int)
+        self.app_tree = Gtk.TreeView(model=self.app_store)
+        self._setup_treeview(self.app_tree, "Process Name", "RAM Used")
+
+        app_scroll = Gtk.ScrolledWindow()
+        app_scroll.set_min_content_height(160)
+        app_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        app_scroll.add(self.app_tree)
+        app_card.pack_start(app_scroll, True, True, 0)
+
+        app_btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        ignore_btn = Gtk.Button(label="Deselect All")
+        ignore_btn.connect("clicked", self._on_ignore_apps)
+        close_btn = Gtk.Button(label="Terminate Selected")
+        apply_css_class(close_btn, "destructive-action")
+        close_btn.connect("clicked", self._on_close_apps)
+        app_btn_row.pack_end(close_btn, False, False, 0)
+        app_btn_row.pack_end(ignore_btn, False, False, 0)
+        app_card.pack_start(app_btn_row, False, False, 0)
+        box.pack_start(app_card, False, False, 0)
+
+        # ── Disk Cleanup ──
+        disk_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        apply_css_class(disk_card, "card")
+
+        disk_hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        disk_hdr = Gtk.Label(label="DISK CLEANUP  (cache · trash · /tmp)", xalign=0)
+        apply_css_class(disk_hdr, "card-header")
+        disk_hdr_row.pack_start(disk_hdr, True, True, 0)
+        self.recovered_lbl = Gtk.Label()
+        self.recovered_lbl.set_markup("<span color='#475569'>Recovered: 0 B</span>")
+        disk_hdr_row.pack_end(self.recovered_lbl, False, False, 0)
+        disk_card.pack_start(disk_hdr_row, False, False, 0)
+
+        # Model: [Selected, Path, Size_str, Size_bytes]
+        self.disk_store = Gtk.ListStore(bool, str, str, float)
+        self.disk_tree = Gtk.TreeView(model=self.disk_store)
+        self._setup_treeview(self.disk_tree, "Path", "Size")
+
+        disk_scroll = Gtk.ScrolledWindow()
+        disk_scroll.set_min_content_height(160)
+        disk_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        disk_scroll.add(self.disk_tree)
+        disk_card.pack_start(disk_scroll, True, True, 0)
+
+        disk_btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        clean_btn = Gtk.Button(label="Clean Selected")
+        apply_css_class(clean_btn, "action-green")
+        clean_btn.connect("clicked", self._on_clean_disk)
+        disk_btn_row.pack_end(clean_btn, False, False, 0)
+        disk_card.pack_start(disk_btn_row, False, False, 0)
+        box.pack_start(disk_card, False, False, 0)
+
+        # ── Boost Mode ──
+        boost_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        boost_card.set_border_width(18)
+        apply_css_class(boost_card, "card")
+
+        boost_icon = Gtk.Image.new_from_icon_name("weather-clear", Gtk.IconSize.DIALOG)
+        boost_card.pack_start(boost_icon, False, False, 0)
+
+        boost_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        boost_title = Gtk.Label(xalign=0)
+        boost_title.set_markup("<span weight='bold' size='13000'>Boost Mode</span>")
+        boost_desc = Gtk.Label(xalign=0)
+        boost_desc.set_markup("<span color='#64748b' size='12000'>Switches CPU to performance governor and pauses background indexing for 1 hour.</span>")
+        boost_desc.set_line_wrap(True)
+        self.boost_status_lbl = Gtk.Label(xalign=0)
+        self.boost_status_lbl.set_markup("<span color='#475569'>● Balanced mode</span>")
+        boost_text.pack_start(boost_title, False, False, 0)
+        boost_text.pack_start(boost_desc, False, False, 0)
+        boost_text.pack_start(self.boost_status_lbl, False, False, 0)
+        boost_card.pack_start(boost_text, True, True, 0)
+
+        self.boost_btn = Gtk.Button(label="🚀  Enable Boost")
+        apply_css_class(self.boost_btn, "suggested-action")
+        self.boost_btn.set_valign(Gtk.Align.CENTER)
+        self.boost_btn.connect("clicked", self._on_toggle_boost)
+        boost_card.pack_end(self.boost_btn, False, False, 0)
+        box.pack_start(boost_card, False, False, 0)
+
+        self.notebook.append_page(scroll, Gtk.Label(label="  Fixes  "))
+
+    # ──────────────────────────────────────────
+    # TAB 3 — DIAGNOSTICS ENGINE
+    # ──────────────────────────────────────────
+    def _build_diagnostics_tab(self):
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        box.set_border_width(20)
+        scroll.add(box)
+
+        # Header card
+        header_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        apply_css_class(header_card, "card")
+
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        diag_title = Gtk.Label(xalign=0)
+        diag_title.set_markup("<span weight='bold' size='14000'>System Diagnostics</span>")
+        top_row.pack_start(diag_title, True, True, 0)
+
+        self.run_diag_btn = Gtk.Button(label="⚡  Run Full Diagnostics")
+        apply_css_class(self.run_diag_btn, "suggested-action")
+        self.run_diag_btn.connect("clicked", self._on_run_diagnostics)
+        top_row.pack_end(self.run_diag_btn, False, False, 0)
+        header_card.pack_start(top_row, False, False, 0)
+
+        desc = Gtk.Label(xalign=0)
+        desc.set_markup("<span color='#64748b'>Checks RAM, disk, swap, background indexing, and pending updates — with one-click fixes.</span>")
+        desc.set_line_wrap(True)
+        header_card.pack_start(desc, False, False, 0)
+        box.pack_start(header_card, False, False, 0)
+
+        # Results container
+        self.diag_results_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        apply_css_class(self.diag_results_card, "card")
+        self.diag_placeholder = Gtk.Label()
+        self.diag_placeholder.set_markup("<span color='#475569'>Run diagnostics to see results.</span>")
+        self.diag_results_card.pack_start(self.diag_placeholder, False, False, 0)
+        box.pack_start(self.diag_results_card, False, False, 0)
+
+        self.notebook.append_page(scroll, Gtk.Label(label="  Diagnostics  "))
+
+    # ──────────────────────────────────────────
+    # TAB 4 — QUICK ACTIONS
+    # ──────────────────────────────────────────
+    def _build_quick_actions_tab(self):
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        box.set_border_width(20)
+        scroll.add(box)
+
+        actions = [
+            ("view-refresh",    "Refresh Desktop UI",
+             "Restarts the file manager desktop icons and the xdg-desktop-portal service — without closing any open apps.",
+             self._on_refresh_desktop),
+            ("network-workgroup", "Repair Network",
+             "Cycles NetworkManager (nmcli off → on) to clear stale connections and fix sudden connectivity drops.",
+             self._on_network_repair),
+            ("user-trash",      "Clear Thumbnail Cache",
+             "Wipes ~/.cache/thumbnails to instantly free space. Thumbnails regenerate on demand.",
+             self._on_clear_thumbnails),
+            ("edit-find",       "Pause File Indexing",
+             "Sends SIGKILL to tracker-miner-fs. Tracker restarts automatically; this just stops a noisy scan mid-flight.",
+             self._on_pause_indexing),
+            ("software-update-available", "Open System Updater",
+             "Launches the system update manager (update-manager or gnome-software) so you can apply pending patches.",
+             self._on_open_updater),
+        ]
+
+        for icon_name, title, desc_text, callback in actions:
+            row_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+            row_card.set_border_width(14)
+            apply_css_class(row_card, "card")
+
+            icon = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.DIALOG)
+            row_card.pack_start(icon, False, False, 0)
+
+            text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            t = Gtk.Label(xalign=0)
+            t.set_markup(f"<span weight='bold' size='13000'>{title}</span>")
+            d = Gtk.Label(xalign=0)
+            d.set_markup(f"<span color='#64748b'>{desc_text}</span>")
+            d.set_line_wrap(True)
+            text_box.pack_start(t, False, False, 0)
+            text_box.pack_start(d, False, False, 0)
+            row_card.pack_start(text_box, True, True, 0)
+
+            btn = Gtk.Button(label="Run")
+            apply_css_class(btn, "suggested-action")
+            btn.set_valign(Gtk.Align.CENTER)
+            btn.connect("clicked", callback)
+            row_card.pack_end(btn, False, False, 0)
+
+            box.pack_start(row_card, False, False, 0)
+
+        self.notebook.append_page(scroll, Gtk.Label(label="  Quick Actions  "))
+
+    # ──────────────────────────────────────────
+    # TREEVIEW HELPER
+    # ──────────────────────────────────────────
+    def _setup_treeview(self, tv, col2, col3):
+        toggle = Gtk.CellRendererToggle()
+        toggle.connect("toggled", self._on_cell_toggled, tv.get_model())
+        tv.append_column(Gtk.TreeViewColumn("✓", toggle, active=0))
+
+        r_text = Gtk.CellRendererText()
+        c_name = Gtk.TreeViewColumn(col2, r_text, text=1)
+        c_name.set_expand(True)
+        tv.append_column(c_name)
+
+        r_size = Gtk.CellRendererText()
+        tv.append_column(Gtk.TreeViewColumn(col3, r_size, text=2))
+
+    def _on_cell_toggled(self, widget, path, model):
+        model[path][0] = not model[path][0]
+
+    # ──────────────────────────────────────────
+    # DASHBOARD — 1-SECOND TICK
+    # ──────────────────────────────────────────
+    def _tick_dashboard(self):
+        cpu   = psutil.cpu_percent()
+        ram   = psutil.virtual_memory()
+        disk  = psutil.disk_usage('/')
+        swap  = psutil.swap_memory()
+
+        # Temperature
+        temp_str = "N/A"
+        if hasattr(psutil, "sensors_temperatures"):
+            temps = psutil.sensors_temperatures()
+            if temps:
+                try:
+                    first = list(temps.values())[0]
+                    if first:
+                        temp_str = f"{first[0].current:.0f}°C"
+                except Exception:
+                    pass
+
+        # Color-coded metric tiles
+        def cpu_color(v):
+            return "#22c55e" if v < 70 else ("#f59e0b" if v < 90 else "#ef4444")
+        def pct_color(v):
+            return "#22c55e" if v < 75 else ("#f59e0b" if v < 90 else "#ef4444")
+
+        self.tile_cpu[1].set_markup(
+            f"<span size='24000' weight='ultrabold' color='{cpu_color(cpu)}'>{cpu:.0f}%</span>")
+        self.tile_ram[1].set_markup(
+            f"<span size='24000' weight='ultrabold' color='{pct_color(ram.percent)}'>{ram.percent:.0f}%</span>")
+        self.tile_disk[1].set_markup(
+            f"<span size='24000' weight='ultrabold' color='{pct_color(disk.percent)}'>{disk.percent:.0f}%</span>")
+        self.tile_temp[1].set_markup(
+            f"<span size='24000' weight='ultrabold'>{temp_str}</span>")
+
+        # Memory bar
+        self.mem_bar.set_fraction(ram.percent / 100)
+        self.mem_bar.set_text(f"{ram.percent:.1f}%")
+        self.mem_detail_lbl.set_markup(
+            f"<span color='#64748b'>{format_size(ram.used)} used  ·  "
+            f"{format_size(ram.available)} free  ·  "
+            f"{format_size(ram.total)} total</span>")
+
+        # Swap bar
+        self.swap_bar.set_fraction(swap.percent / 100 if swap.total > 0 else 0)
+        self.swap_bar.set_text(f"{swap.percent:.1f}%" if swap.total > 0 else "No swap")
+        self.swap_detail_lbl.set_markup(
+            f"<span color='#64748b'>{format_size(swap.used)} used  ·  "
+            f"{format_size(swap.total)} total</span>")
+
+        # Disk bar
+        self.disk_bar.set_fraction(disk.percent / 100)
+        self.disk_bar.set_text(f"{disk.percent:.1f}%")
+        self.disk_detail_lbl.set_markup(
+            f"<span color='#64748b'>{format_size(disk.used)} used  ·  "
+            f"{format_size(disk.free)} free  ·  "
+            f"{format_size(disk.total)} total</span>")
+
+        # Health score
+        score = 100
+        if ram.percent >= 80:
+            score -= 10
+            self.ind_mem.set_markup(f"<span color='#f59e0b'>⚠  RAM {ram.percent:.0f}%</span>")
+        elif ram.percent >= 90:
+            score -= 20
+            self.ind_mem.set_markup(f"<span color='#ef4444'>✕  RAM critical</span>")
+        else:
+            self.ind_mem.set_markup(f"<span color='#22c55e'>✓  RAM ok</span>")
+
+        if cpu >= 80:
+            score -= 10
+            self.ind_cpu.set_markup(f"<span color='#f59e0b'>⚠  CPU {cpu:.0f}%</span>")
+        else:
+            self.ind_cpu.set_markup(f"<span color='#22c55e'>✓  CPU ok</span>")
+
+        if disk.percent >= 85:
+            score -= 15
+            self.ind_disk.set_markup(f"<span color='#ef4444'>✕  Disk {disk.percent:.0f}%</span>")
+        else:
+            self.ind_disk.set_markup(f"<span color='#22c55e'>✓  Disk ok</span>")
+
+        if not self.updates_checked:
+            self.ind_upd.set_markup("<span color='#475569'>● Updates…</span>")
+        elif self.updates_pending:
+            score -= 5
+            self.ind_upd.set_markup("<span color='#f59e0b'>⚠  Updates pending</span>")
+        else:
+            self.ind_upd.set_markup("<span color='#22c55e'>✓  Up to date</span>")
+
+        score = max(0, score)
+        color = "#22c55e" if score > 85 else ("#f59e0b" if score > 60 else "#ef4444")
+        self.health_score_lbl.set_markup(
+            f"<span size='34000' weight='ultrabold' color='{color}'>{score}/100</span>")
+        self.topbar_health.set_markup(
+            f"<span color='{color}'>●  Health {score}/100</span>")
+
+        now = datetime.now().strftime("%H:%M:%S")
+        self.health_time_lbl.set_markup(f"<span color='#475569'>{now}</span>")
+
+        # Boost countdown tick
+        if self.boost_active:
+            self._check_boost_timer()
+
+        return True  # keep running
+
+    # ──────────────────────────────────────────
+    # FIXES TAB — DATA LOAD / REFRESH
+    # ──────────────────────────────────────────
+    def _tick_fixes(self):
+        self.refresh_fixes_data()
+        now = datetime.now().strftime("%H:%M:%S")
+        self._set_status(f"Auto-refreshed at {now}")
+        return True
+
+    def refresh_fixes_data(self):
+        selected_pids     = {row[4] for row in self.app_store if row[0]}
+        unselected_paths  = {row[1] for row in self.disk_store if not row[0]}
+
+        # Heavy apps
+        self.app_store.clear()
+        current_uid = os.getuid()
+        apps = []
+        for proc in psutil.process_iter(['pid', 'name', 'uids', 'memory_info']):
+            try:
+                if proc.info['uids'].real == current_uid:
+                    mem = proc.info['memory_info'].rss
+                    if mem > 100 * 1024 * 1024:
+                        apps.append((proc.info['name'], mem, proc.info['pid']))
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        apps.sort(key=lambda x: x[1], reverse=True)
+        for name, mem, pid in apps:
+            self.app_store.append([pid in selected_pids, name, format_size(mem), mem, pid])
+        self.app_count_lbl.set_markup(
+            f"<span color='#64748b'>{len(apps)} process{'es' if len(apps) != 1 else ''}</span>")
+
+        # Disk cleanup targets
+        self.disk_store.clear()
+        targets = [
+            Path.home() / ".cache" / "thumbnails",
+            Path.home() / ".local" / "share" / "Trash" / "files",
+            Path("/tmp"),
+        ]
+        files_found = []
+        for target in targets:
+            if not target.exists():
+                continue
+            try:
+                for item in target.iterdir():
+                    try:
+                        if item.stat().st_uid == current_uid:
+                            size = (item.stat().st_size if item.is_file()
+                                    else sum(f.stat().st_size for f in item.rglob('*') if f.is_file()))
+                            if size > 0:
+                                files_found.append((str(item), size))
+                    except (PermissionError, OSError):
+                        pass
+            except PermissionError:
+                pass
+        files_found.sort(key=lambda x: x[1], reverse=True)
+        for path_str, size in files_found:
+            self.disk_store.append(
+                [path_str not in unselected_paths, path_str, format_size(size), size])
+
+    # ──────────────────────────────────────────
+    # FIXES TAB — ACTIONS
+    # ──────────────────────────────────────────
+    def _on_ignore_apps(self, widget):
+        for row in self.app_store:
+            row[0] = False
+
+    def _on_close_apps(self, widget):
+        killed = 0
+        for row in self.app_store:
+            if row[0]:
+                try:
+                    os.kill(row[4], signal.SIGTERM)
+                    killed += 1
+                except ProcessLookupError:
+                    pass
+        self._set_status(f"Sent SIGTERM to {killed} process(es).")
+        GLib.timeout_add(600, self.refresh_fixes_data)
+
+    def _on_clean_disk(self, widget):
+        to_remove = [(row.iter, row[1], row[3]) for row in self.disk_store if row[0]]
+        for tree_iter, path_str, size_bytes in to_remove:
+            p = Path(path_str)
+            try:
+                if p.is_file() or p.is_symlink():
+                    p.unlink()
+                elif p.is_dir():
+                    shutil.rmtree(p)
+                self.total_recovered_bytes += size_bytes
+                self.disk_store.remove(tree_iter)
+            except Exception as e:
+                print(f"[cleanup] could not remove {path_str}: {e}")
+        self.recovered_lbl.set_markup(
+            f"<span color='#22c55e' weight='bold'>Recovered: {format_size(self.total_recovered_bytes)}</span>")
+        self._set_status(f"Freed {format_size(self.total_recovered_bytes)} total.")
+        self.refresh_fixes_data()
+
+    # ──────────────────────────────────────────
+    # BOOST MODE
+    # ──────────────────────────────────────────
+    def _on_toggle_boost(self, widget):
+        if not self.boost_active:
+            self._enable_boost()
+        else:
+            self._disable_boost()
+
+    def _enable_boost(self):
+        self.boost_active  = True
+        self.boost_end_time = datetime.now() + timedelta(hours=1)
+        subprocess.run(["powerprofilesctl", "set", "performance"], check=False)
+        subprocess.run(["tracker3", "daemon", "-k"], check=False)
+        apply_css_class(self.boost_btn, "destructive-action")
+        self.boost_btn.get_style_context().remove_class("suggested-action")
+        self.boost_btn.set_label("🛑  Cancel Boost")
+        self._set_status("Boost mode enabled — CPU set to performance governor.")
+
+    def _disable_boost(self):
+        self.boost_active  = False
+        self.boost_end_time = None
+        subprocess.run(["powerprofilesctl", "set", "balanced"], check=False)
+        self.boost_btn.get_style_context().remove_class("destructive-action")
+        apply_css_class(self.boost_btn, "suggested-action")
+        self.boost_btn.set_label("🚀  Enable Boost")
+        self.boost_status_lbl.set_markup("<span color='#475569'>● Balanced mode</span>")
+        self._set_status("Boost mode disabled — CPU restored to balanced mode.")
+
+    def _check_boost_timer(self):
+        if not self.boost_active or not self.boost_end_time:
+            return
+        remaining = self.boost_end_time - datetime.now()
+        if remaining.total_seconds() <= 0:
+            self._disable_boost()
+            self.boost_status_lbl.set_markup(
+                "<span color='#22c55e'>● Boost session complete — system restored.</span>")
+        else:
+            mins, secs = divmod(int(remaining.total_seconds()), 60)
+            self.boost_status_lbl.set_markup(
+                f"<span color='#ef4444' weight='bold'>🔥 BOOST ACTIVE — {mins}m {secs}s remaining</span>")
+
+    # ──────────────────────────────────────────
+    # DIAGNOSTICS ENGINE  (from diagnostics.py)
+    # ──────────────────────────────────────────
+    def _on_run_diagnostics(self, widget):
+        # Clear previous results
+        for child in self.diag_results_card.get_children():
+            self.diag_results_card.remove(child)
+
+        spinner_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        sp = Gtk.Spinner()
+        sp.start()
+        spinner_row.pack_start(sp, False, False, 0)
+        spinner_row.pack_start(
+            self._label("<span color='#64748b'>Running checks… please wait.</span>"), False, False, 0)
+        self.diag_results_card.pack_start(spinner_row, False, False, 0)
+        self.diag_results_card.show_all()
+        self.run_diag_btn.set_sensitive(False)
+
+        threading.Thread(target=self._run_diag_checks, daemon=True).start()
+
+    def _run_diag_checks(self):
+        results = []
+
+        # 1. RAM
+        ram = psutil.virtual_memory()
+        if ram.percent > 85:
+            top_app = max(self.app_store, key=lambda r: r[3]) if len(self.app_store) > 0 else None
+            msg = f"<b>Critical RAM Usage ({ram.percent:.0f}%)</b>\n"
+            if top_app:
+                msg += f"<span color='#64748b'>'{top_app[1]}' is using {top_app[2]}. Consider closing it.</span>"
+            else:
+                msg += "<span color='#64748b'>Multiple processes are consuming almost all memory.</span>"
+            results.append(("dialog-warning", msg, self._fix_ram, "Review Apps", "badge-red"))
+
+        # 2. Disk
+        disk = psutil.disk_usage('/')
+        if disk.percent > 90:
+            msg = (f"<b>Disk Almost Full ({disk.percent:.0f}%)</b>\n"
+                   f"<span color='#64748b'>Only {format_size(disk.free)} free. "
+                   f"This causes severe slowdowns.</span>")
+            results.append(("drive-harddisk", msg, self._fix_disk, "Select for Cleanup", "badge-red"))
+
+        # 3. Swap
+        swap = psutil.swap_memory()
+        swappiness = "unknown"
+        try:
+            with open("/proc/sys/vm/swappiness") as f:
+                swappiness = f.read().strip()
+        except Exception:
+            pass
+        if swap.total > 0 and swap.percent > 60:
+            msg = (f"<b>High Swap Usage ({swap.percent:.0f}%)</b>\n"
+                   f"<span color='#64748b'>PC is using the disk as RAM (swappiness={swappiness}). "
+                   f"This is much slower than real RAM.</span>")
+            results.append(("media-memory", msg, None, None, "badge-orange"))
+
+        # 4. Background indexing (Tracker Miner)
+        indexing_active = False
+        for proc in psutil.process_iter(['name', 'cpu_percent']):
+            try:
+                if 'tracker-miner' in proc.info['name'] and proc.cpu_percent(interval=0.1) > 10.0:
+                    indexing_active = True
+                    break
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        if indexing_active:
+            msg = ("<b>Background File Indexing Active</b>\n"
+                   "<span color='#64748b'>tracker-miner-fs is scanning your files. "
+                   "This is a temporary CPU spike; you can pause it.</span>")
+            results.append(("edit-find", msg, self._fix_indexing, "Pause Indexing", "badge-orange"))
+
+        # 5. Pending updates
+        try:
+            apt_out = subprocess.check_output(
+                ["apt", "list", "--upgradable"], stderr=subprocess.DEVNULL, text=True)
+            count = len(apt_out.strip().split('\n')) - 1
+            if count > 5:
+                msg = (f"<b>{count} System Updates Pending</b>\n"
+                       f"<span color='#64748b'>Outdated packages may have unpatched performance bugs.</span>")
+                results.append(("software-update-available", msg,
+                                self._fix_updates, "Open Updater", "badge-orange"))
+        except Exception:
+            pass
+
+        GLib.idle_add(self._display_diag_results, results)
+
+    def _display_diag_results(self, results):
+        for child in self.diag_results_card.get_children():
+            self.diag_results_card.remove(child)
+
+        if not results:
+            ok_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            ok_icon = Gtk.Image.new_from_icon_name("emblem-default", Gtk.IconSize.LARGE_TOOLBAR)
+            ok_row.pack_start(ok_icon, False, False, 0)
+            ok_lbl = self._label(
+                "<span color='#22c55e' weight='bold'>All clear!</span>  "
+                "<span color='#64748b'>No major bottlenecks detected right now.</span>")
+            ok_row.pack_start(ok_lbl, True, True, 0)
+            self.diag_results_card.pack_start(ok_row, False, False, 0)
+        else:
+            for icon_name, msg, fix_cb, fix_lbl, badge_class in results:
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                row.set_border_width(10)
+                apply_css_class(row, "diag-row")
+
+                icon = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.LARGE_TOOLBAR)
+                row.pack_start(icon, False, False, 0)
+
+                lbl = Gtk.Label(xalign=0)
+                lbl.set_markup(msg)
+                lbl.set_line_wrap(True)
+                row.pack_start(lbl, True, True, 0)
+
+                if fix_cb and fix_lbl:
+                    btn = Gtk.Button(label=fix_lbl)
+                    btn.connect("clicked", fix_cb)
+                    btn.set_valign(Gtk.Align.CENTER)
+                    row.pack_end(btn, False, False, 0)
+
+                self.diag_results_card.pack_start(row, False, False, 0)
+
+        self.run_diag_btn.set_sensitive(True)
+        self.diag_results_card.show_all()
+        self._set_status("Diagnostics complete.")
+
+    # Diagnostic fix actions
+    def _fix_ram(self, widget):
+        self.notebook.set_current_page(1)  # Jump to Fixes tab
+
+    def _fix_disk(self, widget):
+        for row in self.disk_store:
+            row[0] = True
+        self.notebook.set_current_page(1)
+
+    def _fix_indexing(self, widget):
+        subprocess.run(["tracker3", "daemon", "-k"], check=False)
+        self._set_status("tracker-miner paused.")
+        self._on_run_diagnostics(None)
+
+    def _fix_updates(self, widget):
+        if shutil.which("update-manager"):
+            subprocess.Popen(["update-manager"])
+        elif shutil.which("gnome-software"):
+            subprocess.Popen(["gnome-software", "--mode=updates"])
+
+    # ──────────────────────────────────────────
+    # QUICK ACTIONS
+    # ──────────────────────────────────────────
+    def _on_refresh_desktop(self, widget):
+        try:
+            subprocess.run(["nemo", "-q"], check=False)
+            subprocess.run(["systemctl", "--user", "restart", "xdg-desktop-portal"], check=False)
+            self._set_status("✓ Desktop UI refreshed.")
+        except Exception as e:
+            self._set_status(f"Error: {e}")
+
+    def _on_network_repair(self, widget):
+        try:
+            subprocess.run(["nmcli", "networking", "off"], check=False)
+            subprocess.run(["nmcli", "networking", "on"],  check=False)
+            self._set_status("✓ Network adapters restarted.")
+        except Exception as e:
+            self._set_status(f"Error: {e}")
+
+    def _on_clear_thumbnails(self, widget):
+        try:
+            tc = Path.home() / ".cache" / "thumbnails"
+            if tc.exists():
+                shutil.rmtree(tc)
+                tc.mkdir(parents=True, exist_ok=True)
+            self._set_status("✓ Thumbnail cache cleared.")
+        except Exception as e:
+            self._set_status(f"Error: {e}")
+
+    def _on_pause_indexing(self, widget):
+        subprocess.run(["tracker3", "daemon", "-k"], check=False)
+        self._set_status("✓ tracker-miner paused. It will restart automatically when needed.")
+
+    def _on_open_updater(self, widget):
+        if shutil.which("update-manager"):
+            subprocess.Popen(["update-manager"])
+        elif shutil.which("gnome-software"):
+            subprocess.Popen(["gnome-software", "--mode=updates"])
+        else:
+            self._set_status("No GUI updater found. Run: sudo apt upgrade")
+
+    # ──────────────────────────────────────────
+    # BACKGROUND: UPDATE CHECK
+    # ──────────────────────────────────────────
+    def _check_updates_bg(self):
+        try:
+            out = subprocess.check_output(
+                ["apt", "list", "--upgradable"], stderr=subprocess.DEVNULL, text=True)
+            if len(out.strip().split('\n')) > 1:
+                self.updates_pending = True
+        except Exception:
+            pass
+        self.updates_checked = True
+
+    # ──────────────────────────────────────────
+    # UTILITIES
+    # ──────────────────────────────────────────
+    def _set_status(self, msg):
+        GLib.idle_add(self.status_lbl.set_markup,
+                      f"<span color='#475569'>{msg}</span>")
+
+    @staticmethod
+    def _label(markup):
+        lbl = Gtk.Label(xalign=0)
+        lbl.set_markup(markup)
+        lbl.set_line_wrap(True)
+        return lbl
+
+
+# ──────────────────────────────────────────────
+# ENTRY POINT
+# ──────────────────────────────────────────────
+if __name__ == "__main__":
+    app = BOSSQuickFix()
+    app.connect("destroy", Gtk.main_quit)
+    app.show_all()
+    Gtk.main()
